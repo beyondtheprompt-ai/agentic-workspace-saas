@@ -192,7 +192,8 @@ After changing `prisma/schema.prisma`, create and apply a migration, run `npx pr
 
 Euler is the automated maintenance agent in this fork. GitHub Actions checks
 at :07 and :37. Each **Asia/Kolkata** date has a stable, randomly spaced plan of
-one to five half-hour slots. That target is a maximum, not a quota. A slot
+one to ten half-hour slots. The scheduled target and the hard limit of ten
+are maximums, not quotas. Zero changes is normal if no eligible patch passes. A slot
 can use its next check on the same date; older slots are not backfilled.
 GitHub can delay or drop scheduled events, so this is not an exact timer.
 

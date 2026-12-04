@@ -13,6 +13,11 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 FORK = "chaitanya24111-alt/agentic-workspace-saas"
 PREFIX = "euler/daily/"
+SLOTS_PER_DAY = 48
+DAILY_MAX = 10
+LEGACY_DAILY_MAX = 5
+# Preserve historic days; the previously planned December 5 one-off was cancelled.
+V2_FIRST_DAY = dt.date(2026, 12, 5)
 SAFE_FILES = {
     "README.md", "app/_components/MapAnnotations.tsx",
     "app/_components/SurfaceVisuals.tsx", "app/globals.css",
@@ -29,15 +34,25 @@ CHECKS = "npm run lint; next typegen; tsc --noEmit; npm test --if-present; Node 
 
 
 def schedule(date):
-    # Versioned seed is part of the reviewed policy. No state, timezone drift, or reroll.
-    rng = random.Random(int.from_bytes(hashlib.sha256(
-        f"outpost-euler-v1/{date}".encode()).digest(), "big"))
-    count = rng.randint(1, 5)
-    bounds = [48 * i // count for i in range(count + 1)]
-    # Each slot lies in its own part of the day; no adjacent slots.
-    slots = [rng.randrange(bounds[i] + (i > 0), bounds[i + 1])
-             for i in range(count)]
-    return slots
+    date = dt.date.fromisoformat(date)
+    if date < V2_FIRST_DAY:
+        # Preserve old plans and ledger recovery, including already shared slots.
+        rng = random.Random(int.from_bytes(hashlib.sha256(
+            f"outpost-euler-v1/{date}".encode()).digest(), "big"))
+        count = rng.randint(1, LEGACY_DAILY_MAX)
+        pick = lambda start, stop, index: rng.randrange(start, stop)
+    else:
+        # Separate hashes for the target and each slot; identical across reruns
+        # and Python versions without relying on implementation-specific RNG.
+        def roll(label, span):
+            value = hashlib.sha256(f"outpost-euler-v2/{date}/{label}".encode()).digest()
+            return int.from_bytes(value, "big") % span
+
+        count = 1 + roll("count", DAILY_MAX)
+        pick = lambda start, stop, index: start + roll(f"slot-{index}", stop - start)
+    bounds = [SLOTS_PER_DAY * i // count for i in range(count + 1)]
+    # Stratify over the day and leave a free check between planned slots.
+    return [pick(bounds[i] + (i > 0), bounds[i + 1], i) for i in range(count)]
 
 
 def now():
@@ -55,9 +70,10 @@ def due(created, actual, completed):
     if date != today or current < index or current - index > 1:
         return None
     # Select before consulting the ledger so retries cannot switch to another slot.
+    slots = schedule(date)
     slot = next((x for x in (index, index - 1)
-                 if x in schedule(date) and current <= x + 1), None)
-    if slot is None or slot in completed or len(completed) >= 5:
+                 if x in slots and current <= x + 1), None)
+    if slot is None or slot in completed or len(completed) >= len(slots):
         return None
     return slot
 
@@ -117,16 +133,17 @@ def ledger(head, date):
     # The most recent foreign commit is the base. Never publish over a branch
     # with hand-written changes or malformed/missing Euler metadata at its tip.
     entries = {}
-    for payload in git("log", "-6", "--format=%s%n%b%x00", head).split("\0"):
+    slots = schedule(date)
+    for payload in git("log", f"-{len(slots) + 1}", "--format=%s%n%b%x00", head).split("\0"):
         subject, _, body = payload.strip().partition("\n")
         m = re.search(rf"^Euler-Slot: {re.escape(date)}/(\d\d)$", body, re.M)
         if not m:
             break
         slot = int(m[1])
-        if slot not in schedule(date) or slot in entries or not subject.startswith("Euler: "):
+        if slot not in slots or slot in entries or not subject.startswith("Euler: "):
             raise ValueError("Invalid slot ledger; refusing to publish")
         entries[slot] = subject
-    if not entries or len(entries) > 5:
+    if not entries or len(entries) > len(slots):
         raise ValueError("Unrecognized daily branch; leaving it alone")
     return entries
 
@@ -456,9 +473,10 @@ def publish(patch):
         summary("Skipped: the existing daily PR is not an open draft to the default branch.")
         return
     if patch and remote == expected:
-        if not re.fullmatch(r"\d\d", slot) or int(slot) not in schedule(date):
+        slots = schedule(date)
+        if not re.fullmatch(r"\d\d", slot) or int(slot) not in slots:
             raise ValueError("Invalid slot")
-        if int(slot) in entries or len(entries) >= 5:
+        if int(slot) in entries or len(entries) >= len(slots):
             summary("Skipped: slot already published or daily cap reached.")
         elif not int(slot) <= current_tick <= int(slot) + 1:
             summary("Skipped: slot expired before publishing.")
