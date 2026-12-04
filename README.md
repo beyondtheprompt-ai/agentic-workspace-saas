@@ -40,7 +40,7 @@ Built step by step in a YouTube tutorial on the **roadsidecoder** channel.<br />
 
 ### Prerequisites
 
-- Node.js 22 or later
+- Node.js 24 (matches the GitHub Actions checks)
 - Free accounts on [Clerk](https://clerk.com), [Supabase](https://supabase.com) and [Google AI Studio](https://aistudio.google.com)
 
 ### 1. Install
@@ -48,10 +48,10 @@ Built step by step in a YouTube tutorial on the **roadsidecoder** channel.<br />
 ```bash
 git clone <this-repo-url> outpost
 cd outpost
-npm install
+npm ci --legacy-peer-deps
 ```
 
-`npm install` also generates the Prisma client.
+This installs the versions in `package-lock.json` without rewriting the lockfile and generates the Prisma client. Use the same command for a clean local checkout and CI.
 
 ### 2. Environment variables
 
@@ -181,6 +181,21 @@ Outpost runs on free tiers out of the box. As you grow, here's how to scale each
 | `npm run start` | Serve the production build |
 | `npm run lint`  | Lint with ESLint           |
 | `npm run seed -- you@email.com [org_id]` | Add demo workspaces (sign in once first) |
+
+### Checks before opening a pull request
+
+After the clean install above, run:
+
+```bash
+npm run lint
+npm exec --no -- next typegen
+npm exec --no -- tsc --noEmit
+npm test --if-present
+```
+
+Run route type generation before TypeScript so App Router types such as
+`PageProps` and `LayoutProps` are available on a fresh checkout. A skipped
+test script is not a passing test suite; run any relevant tests that exist.
 
 After changing `prisma/schema.prisma`, create and apply a migration, run `npx prisma generate`, and restart the dev server.
 
