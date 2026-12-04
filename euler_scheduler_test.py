@@ -21,10 +21,10 @@ class ScheduleTests(unittest.TestCase):
     def test_365_days_are_stable_spread_and_vary(self):
         counts, plans = set(), set()
         for day in range(365):
-            date = (dt.date(2026, 12, 4) + dt.timedelta(days=day)).isoformat()
+            date = (e.V2_FIRST_DAY + dt.timedelta(days=day)).isoformat()
             slots = e.schedule(date)
             self.assertEqual(slots, e.schedule(date))
-            self.assertTrue(1 <= len(slots) <= 5)
+            self.assertTrue(1 <= len(slots) <= e.DAILY_MAX)
             self.assertTrue(all(0 <= x < 48 for x in slots))
             self.assertEqual(sorted(set(slots)), slots)
             self.assertTrue(all(b - a >= 2 for a, b in zip(slots, slots[1:])))
@@ -32,7 +32,7 @@ class ScheduleTests(unittest.TestCase):
                                 for i, x in enumerate(slots)))
             counts.add(len(slots))
             plans.add(tuple(slots))
-        self.assertEqual(counts, set(range(1, 6)))
+        self.assertEqual(counts, set(range(1, e.DAILY_MAX + 1)))
         self.assertGreater(len(plans), 200)
 
     def test_slot_delay_retry_cutoff_and_ist_day(self):
@@ -43,8 +43,15 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(e.due(at(date, slot + 1), at(date, slot + 1), {}), slot)
         self.assertIsNone(e.due(at(date, slot), at(date, slot + 2), {}))
         self.assertIsNone(e.due(at(date, slot), at(date, slot), {slot: "already pushed"}))
-        self.assertIsNone(e.due(at(date, slot), at(date, slot), set(range(5))))
+        self.assertIsNone(e.due(at(date, slot), at(date, slot),
+                                set(range(48)) - {slot}))
         self.assertIsNone(e.due(at(date, slot), at("2026-12-05", 0), {}))
+
+
+    def test_original_plan_preserved_before_cap_change(self):
+        self.assertEqual(e.schedule("2026-12-04"), [31])
+        self.assertTrue(all(len(e.schedule((e.V2_FIRST_DAY - dt.timedelta(days=n)).isoformat()))
+                            <= e.LEGACY_DAILY_MAX for n in range(1, 14)))
 
 
 class GitTests(unittest.TestCase):
@@ -85,6 +92,31 @@ class GitTests(unittest.TestCase):
         e.capture(str(fname))
         e.git("reset", "--hard", self.base)
         return str(fname)
+
+    def test_ten_slot_ledger_and_full_day_refuse_extra_contribution(self):
+        date = next(
+            day for i in range(365)
+            if len(e.schedule(day := (e.V2_FIRST_DAY + dt.timedelta(days=i)).isoformat()))
+            == e.DAILY_MAX
+        )
+        branch = e.PREFIX + date
+        slots = e.schedule(date)
+        path = Path("README.md")
+        for index, slot in enumerate(slots, 1):
+            path.write_text(self.original.replace("Incorrect tutorial prerequisite.",
+                                                  f"Fixture change {index}."))
+            e.git("add", "README.md")
+            e.git("commit", "-qm", f"Euler: fixture change {index}",
+                  "-m", f"Euler-Slot: {date}/{slot:02}")
+        e.git("push", "origin", f"HEAD:refs/heads/{branch}")
+        head = e.remote_head(branch)
+        self.assertEqual(set(e.ledger(head, date)), set(slots))
+        self.assertIsNone(e.due(at(date, slots[-1]), at(date, slots[-1]), set(slots)))
+        e.git("commit", "--allow-empty", "-qm", "Euler: duplicate fixture",
+              "-m", f"Euler-Slot: {date}/{slots[0]:02}")
+        e.git("push", "origin", f"HEAD:refs/heads/{branch}")
+        with self.assertRaises(ValueError):
+            e.ledger(e.remote_head(branch), date)
 
     def test_no_change_does_not_generate_patch(self):
         fname = self.root / "no-change.patch"
@@ -179,6 +211,65 @@ class GitTests(unittest.TestCase):
             e.publish(str(second))
             self.assertEqual(api.call_args.args[:3], ("--method", "PATCH", f"repos/{e.FORK}/pulls/7"))
         self.assertEqual(e.git("rev-list", "--count", f"{self.base}..{e.remote_head(self.branch)}"), "2")
+
+
+class BacklogTests(unittest.TestCase):
+    manifest = {
+        "approved": True,
+        "tasks": [
+            {"id": "OUT-101", "paths": ["README.md"]},
+            {"id": "OUT-102", "paths": ["tests/base64.test.mjs"]},
+            {"id": "OUT-103", "paths": ["app/globals.css"]}
+        ],
+        "gates": [{"id": "G-01"}]
+    }
+
+    def test_pending_or_failed_work_does_not_block_other_tasks(self):
+        self.assertEqual(e.choose_task(self.manifest["tasks"], set(), {"OUT-101"},
+                                       set(), {"OUT-102": 123})["id"], "OUT-103")
+        self.assertIsNone(e.choose_task(self.manifest["tasks"], {"OUT-101"}, {"OUT-102"},
+                                        {"app/globals.css"}, {}))
+
+    def test_daily_draft_identifiers_are_exact(self):
+        self.assertEqual(e.task_markers("- 05:30 IST: Euler: [OUT-101] Correct setup\n"
+                                        "Ignore this [OUT-123]\n"
+                                        "- 09:00 IST: Euler: [OUT-102] Add tests"), {"OUT-101", "OUT-102"})
+
+    def test_both_approval_and_green_main_required_for_completion(self):
+        for approved, criteria, green in ((False, True, 55),
+                                          (True, False, 55),
+                                          (True, True, None),
+                                          (True, True, 55)):
+            with self.subTest(approved=approved, evidence=criteria, verification=green):
+                with patch.object(e, "recorded_evidence", return_value=criteria), patch.object(
+                    e, "main_green", return_value=green
+                ), patch.object(e, "summary"):
+                    result = e.report_backlog({**self.manifest, "approved": approved},
+                                              "a" * 40, "main", "2026-12-05", {}, False)
+                self.assertEqual(result[2], bool(approved and criteria and green))
+
+    def test_main_verification_only_uses_current_sha_push(self):
+        stale, current = "a" * 40, "b" * 40
+        with patch.object(e, "api", side_effect=[
+            {"workflow_runs": [{"id": 10, "head_sha": stale, "event": "push"},
+                               {"id": 11, "head_sha": current, "event": "workflow_dispatch"},
+                               {"id": 12, "head_sha": current, "event": "push"}]},
+            {"jobs": [{"name": e.MAIN_JOB, "conclusion": "success"}]}
+        ]) as api:
+            self.assertEqual(e.main_green(current, "main"), 12)
+            self.assertTrue(api.call_args.args[0].endswith("/12/jobs"))
+
+    def test_failed_or_no_change_edit_blocks_task_for_today(self):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "9"}), patch.object(e, "api", side_effect=[
+            {"workflow_runs": [{"id": 1, "created_at": "2026-12-05T00:07:00Z", "event": "schedule"},
+                               {"id": 2, "created_at": "2026-12-05T03:37:00Z", "event": "schedule"},
+                               {"id": 9, "created_at": "2026-12-05T03:37:00Z", "event": "schedule"}]},
+            {"jobs": [{"name": "Edit / OUT-101", "conclusion": "success"},
+                       {"name": "Verify / OUT-101", "conclusion": "failure"}]},
+            {"jobs": [{"name": "Edit / OUT-102", "conclusion": "success"},
+                       {"name": "Verify / OUT-102", "conclusion": "skipped"}]}
+        ]):
+            self.assertEqual(e.attempts("2026-12-05"), {"OUT-101": 1, "OUT-102": 2})
 
 
 if __name__ == "__main__":
