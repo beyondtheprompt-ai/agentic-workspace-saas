@@ -1,0 +1,327 @@
+"""Outpost's trusted scheduler and patch policy; uses only the Python standard library."""
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess as sp
+import sys
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+FORK = "chaitanya24111-alt/agentic-workspace-saas"
+PREFIX = "euler/daily/"
+SAFE_FILES = {
+    "README.md", "app/_components/MapAnnotations.tsx",
+    "app/_components/SurfaceVisuals.tsx", "app/globals.css",
+    "lib/base64.ts", "lib/utils.ts",
+}
+SAFE_PATH = re.compile(r"(?:components/ui/[\w-]+\.tsx|tests/[\w-]+\.test\.mjs|docs/[\w-]+\.md)\Z")
+README_MARKER = "## Euler development scheduler"
+SHA = r"[0-9a-f]{40}"
+DATE = r"\d{4}-\d{2}-\d{2}"
+CHECKS = "npm run lint; next typegen; tsc --noEmit; npm test --if-present; Node tests when present"
+
+
+def schedule(date):
+    # Versioned seed is part of the reviewed policy. No state, timezone drift, or reroll.
+    rng = random.Random(int.from_bytes(hashlib.sha256(
+        f"outpost-euler-v1/{date}".encode()).digest(), "big"))
+    count = rng.randint(1, 5)
+    bounds = [48 * i // count for i in range(count + 1)]
+    # Each slot lies in its own part of the day; no adjacent slots.
+    slots = [rng.randrange(bounds[i] + (i > 0), bounds[i + 1])
+             for i in range(count)]
+    return slots
+
+
+def now():
+    return dt.datetime.now(IST)
+
+
+def tick(time):
+    time = time.astimezone(IST)
+    return time.date().isoformat(), time.hour * 2 + time.minute // 30
+
+
+def due(created, actual, completed):
+    date, index = tick(created)
+    today, current = tick(actual)
+    if date != today or current < index or current - index > 1:
+        return None
+    # Select before consulting the ledger so retries cannot switch to another slot.
+    slot = next((x for x in (index, index - 1)
+                 if x in schedule(date) and current <= x + 1), None)
+    if slot is None or slot in completed or len(completed) >= 5:
+        return None
+    return slot
+
+
+def command(*args, check=True):
+    return sp.run(args, text=True, stdout=sp.PIPE, check=check).stdout
+
+
+def git(*args):
+    return command("git", *args).rstrip("\n")
+
+
+def output(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+        for key, value in values.items():
+            line = str(value)
+            if "\n" in line or "\r" in line:
+                raise ValueError("Invalid output")
+            print(f"{key}={line}", file=file)
+
+
+def summary(message):
+    print(message)
+    if filename := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(filename, "a", encoding="utf-8") as file:
+            print(message, file=file)
+
+
+def remote_head(branch):
+    result = sp.run(["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"],
+                    text=True, capture_output=True)
+    if result.returncode == 2:
+        return ""
+    result.check_returncode()
+    head, ref = result.stdout.strip().split("\t")
+    if not re.fullmatch(SHA, head) or ref != f"refs/heads/{branch}":
+        raise ValueError("Unexpected remote head")
+    return head
+
+
+def api(*args):
+    return json.loads(command("gh", "api", *args))
+
+
+def day_pr(branch):
+    result = api("--method", "GET", f"repos/{FORK}/pulls", "-f", "state=all",
+                 "-f", f"head={FORK.split('/')[0]}:{branch}", "-f", "per_page=100")
+    if len(result) > 1:
+        raise ValueError("Ambiguous daily PRs; review this branch manually")
+    return result[0] if result else None
+
+
+def ledger(head, date):
+    if not head:
+        return {}
+    git("fetch", "--no-tags", "origin", head)
+    # The most recent foreign commit is the base. Never publish over a branch
+    # with hand-written changes or malformed/missing Euler metadata at its tip.
+    entries = {}
+    for payload in git("log", "-6", "--format=%s%n%b%x00", head).split("\0"):
+        subject, _, body = payload.strip().partition("\n")
+        m = re.search(rf"^Euler-Slot: {re.escape(date)}/(\d\d)$", body, re.M)
+        if not m:
+            break
+        slot = int(m[1])
+        if slot not in schedule(date) or slot in entries or not subject.startswith("Euler: "):
+            raise ValueError("Invalid slot ledger; refusing to publish")
+        entries[slot] = subject
+    if not entries or len(entries) > 5:
+        raise ValueError("Unrecognized daily branch; leaving it alone")
+    return entries
+
+
+def plan():
+    if os.environ["GITHUB_REPOSITORY"] != FORK:
+        raise ValueError("Unexpected repository")
+    created = dt.datetime.fromisoformat(api(
+        f"repos/{FORK}/actions/runs/{int(os.environ['GITHUB_RUN_ID'])}")["created_at"])
+    actual = now()
+    date, _ = tick(actual)
+    branch = PREFIX + date
+    times = ", ".join(f"{x//2:02}:{x%2*30:02}" for x in schedule(date))
+    summary(f"**India plan {date}:** {times} IST. A target is a cap, not a quota.")
+    if tick(created)[0] != date:
+        summary("Skipped: this run was created on an earlier India date.")
+        return
+    head = remote_head(branch)
+    entries = ledger(head, date)
+    pr = day_pr(branch) if head else None
+    active = not pr or (pr["state"] == "open" and pr["draft"])
+    if not active:
+        summary("Skipped: today's draft was closed, merged, or marked ready.")
+    slot = due(created, actual, entries) if active else None
+    output(date=date, branch=branch, recover=str(bool(head and not pr)).lower(),
+           head=head, slot="" if slot is None else f"{slot:02}",
+           base=head or git("rev-parse", "HEAD"))
+    if slot is None:
+        summary("No eligible unpublished slot at this check.")
+        return
+    # Pending PR filenames, not titles/bodies, are provided to the agent as data.
+    pending = api("--method", "GET", f"repos/{FORK}/pulls", "-f", "state=open",
+                  "-f", "per_page=100")
+    if len(pending) == 100:
+        raise ValueError("Too many open PRs to check safely")
+    files = set()
+    for pr in pending:
+        if (pr["head"]["ref"].startswith(PREFIX) and pr["head"]["ref"] != branch
+                and (pr["head"].get("repo") or {}).get("full_name") == FORK):
+            changes = api("--method", "GET", f"repos/{FORK}/pulls/{int(pr['number'])}/files",
+                          "-f", "per_page=100")
+            if len(changes) == 100:
+                raise ValueError("Pending Euler PR exceeds the overlap review limit")
+            files.update(c["filename"] for c in changes if allowed(c["filename"]))
+    output(blocked=json.dumps(sorted(files), separators=(",", ":")))
+
+
+def allowed(name):
+    return name in SAFE_FILES or bool(
+        SAFE_PATH.fullmatch(name) and name != "docs/euler-scheduler.md")
+
+
+def validate(blocked=()):
+    """Validate the staged tree on a clean checkout before checks or publishing."""
+    paths = git("diff", "--cached", "--no-renames", "--name-only", "-z").rstrip("\0")
+    names = paths.split("\0") if paths else []
+    if not names:
+        return []
+    if len(names) > 4 or any(not allowed(p) or p in blocked for p in names):
+        raise ValueError("Patch is out of scope or overlaps a pending Euler PR")
+    for row in git("diff", "--cached", "--raw", "--no-renames", "-z").rstrip("\0").split("\0")[::2]:
+        old, new, _, _, status = row[1:].split()
+        if new != "100644" or old not in {"100644", "000000"} or status not in {"A", "M"}:
+            raise ValueError("Only regular text additions and edits are allowed")
+    churn = 0
+    for line in git("diff", "--cached", "--numstat").splitlines():
+        added, removed, _ = line.split("\t", 2)
+        churn += int(added) + int(removed)  # Binary changes fail closed.
+    if churn > 180:
+        raise ValueError("Patch exceeds the 180 changed-line limit")
+    if "README.md" in names:
+        before = git("show", "HEAD:README.md")
+        after = git("show", ":README.md")
+        if before.partition(README_MARKER)[1:] != after.partition(README_MARKER)[1:]:
+            raise ValueError("Scheduler README instructions are out of scope")
+    git("diff", "--cached", "--check")
+    return names
+
+
+def capture(path):
+    git("add", "-A")
+    paths = validate(json.loads(os.environ["BLOCKED"]))
+    output(patch="true" if paths else "false")
+    if paths:
+        data = sp.check_output(["git", "diff", "--cached", "--binary", "--no-ext-diff"])
+        if len(data) > 65536:
+            raise ValueError("Patch exceeds 64 KiB")
+        Path(path).write_bytes(data)
+    else:
+        summary("Euler found no qualifying improvement. No push.")
+
+
+def apply(path):
+    patch = Path(path)
+    if not patch.is_file() or patch.is_symlink() or not 0 < patch.stat().st_size <= 65536:
+        raise ValueError("Invalid patch artifact")
+    git("apply", "--index", "--whitespace=error", str(patch.resolve()))
+    paths = validate(json.loads(os.environ["BLOCKED"]))
+    if not paths:
+        raise ValueError("Empty patch")
+    return paths
+
+
+def check_project():
+    cmds = [
+        ("dependency install", ["npm", "ci", "--legacy-peer-deps", "--no-audit", "--no-fund"]),
+        ("lint", ["npm", "run", "lint"]),
+        ("Next.js route type generation", ["npm", "exec", "--no", "--", "next", "typegen"]),
+        ("type check", ["npm", "exec", "--no", "--", "tsc", "--noEmit"]),
+        ("configured tests (if present)", ["npm", "test", "--if-present"]),
+    ]
+    tests = sorted(str(path) for path in Path("tests").glob("*.test.mjs"))
+    if tests:
+        cmds.append(("Node regression tests", ["node", "--test", *tests]))
+    # Project checks get no Actions control-file paths, model key, or token.
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "TERM") if k in os.environ}
+    env["CI"] = "true"
+    env["NEXT_TELEMETRY_DISABLED"] = "1"
+    failed = False
+    for index, (label, args) in enumerate(cmds):
+        code = sp.run(args, env=env).returncode
+        summary(f"- {label}: exit {code}")
+        failed |= code != 0
+        if index == 0 and failed:
+            return 1
+    return int(failed)
+
+
+def publish(patch):
+    date, branch, base = (os.environ[k] for k in ("DAY", "BRANCH", "BASE"))
+    slot, expected, default = (os.environ[k] for k in ("SLOT", "DAY_HEAD", "DEFAULT"))
+    if (os.environ["GITHUB_REPOSITORY"] != FORK or not re.fullmatch(DATE, date)
+            or branch != PREFIX + date or not re.fullmatch(SHA, base)):
+        raise ValueError("Invalid publishing target")
+    current_date, current_tick = tick(now())
+    if current_date != date:
+        summary("Skipped: India calendar day expired.")
+        return
+    remote = remote_head(branch)
+    entries = ledger(remote, date)
+    pr = day_pr(branch) if remote else None
+    if pr and (pr["base"]["ref"] != default or pr["state"] != "open" or not pr["draft"]):
+        summary("Skipped: the existing daily PR is not an open draft to the default branch.")
+        return
+    if patch and remote == expected:
+        if not re.fullmatch(r"\d\d", slot) or int(slot) not in schedule(date):
+            raise ValueError("Invalid slot")
+        if int(slot) in entries or len(entries) >= 5:
+            summary("Skipped: slot already published or daily cap reached.")
+        elif not int(slot) <= current_tick <= int(slot) + 1:
+            summary("Skipped: slot expired before publishing.")
+        elif git("rev-parse", "HEAD") != base or (remote and base != remote):
+            raise ValueError("Checkout is not the validated base")
+        else:
+            paths = apply(patch)
+            note_file = Path(patch).with_name("change-summary.txt")
+            note = ""
+            if note_file.is_file() and not note_file.is_symlink() and note_file.stat().st_size <= 256:
+                note = note_file.read_text(encoding="utf-8", errors="replace").strip()
+            title = ("Euler: " + note
+                     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,'()/:-]{8,110}", note)
+                     else f"Euler: improve {', '.join(paths)}")
+            git("-c", "user.name=github-actions[bot]",
+                "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "-c", "core.hooksPath=/dev/null", "commit", "-m", title,
+                "-m", f"Euler-Slot: {date}/{slot}\nEuler-Paths: {', '.join(paths)}",
+                "-m", f"Euler-Checks: {CHECKS}")
+            # Never overwrite a branch or push to upstream.
+            git("push", "origin", f"HEAD:refs/heads/{branch}")
+            remote = git("rev-parse", "HEAD")
+            entries[int(slot)] = title
+            summary(f"Published one validated commit for slot {date}/{slot}.")
+    elif patch:
+        summary("Skipped: the daily branch advanced. No overwrite.")
+    if not remote:
+        return
+    commits = "\n".join(f"- {i//2:02}:{i%2*30:02} IST: {entries[i]}"
+                        for i in sorted(entries))
+    # The head is the durable ledger: a later check can recreate a missing draft
+    # without re-applying a patch, including when no new slot is due.
+    body = f"Small, verified Outpost contributions for {date} (Asia/Kolkata).\n\n{commits}\n\nChecks: {CHECKS}.\n\nHuman review and merge only."
+    if pr:
+        if entries:
+            api("--method", "PATCH", f"repos/{FORK}/pulls/{int(pr['number'])}", "-f", f"body={body}")
+    else:
+        pr = api("--method", "POST", f"repos/{FORK}/pulls", "-f", f"head={branch}",
+                 "-f", f"base={default}", "-f", f"title=Euler Outpost improvements: {date}",
+                 "-f", f"body={body}", "-F", "draft=true")
+    summary("Draft: " + pr["html_url"])
+
+
+if __name__ == "__main__":
+    operation, *args = sys.argv[1:]
+    if operation == "check":
+        sys.exit(check_project())
+    try:
+        {"plan": plan, "capture": capture, "apply": apply,
+         "publish": lambda *arg: publish(arg[0] if arg else None)}[operation](*args)
+    except (ValueError, sp.CalledProcessError, OSError) as exc:
+        summary(f"Skipped: {type(exc).__name__}. No unchecked patch can be published.")
+        raise

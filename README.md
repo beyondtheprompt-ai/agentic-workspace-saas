@@ -187,3 +187,61 @@ After changing `prisma/schema.prisma`, create and apply a migration, run `npx pr
 ## License
 
 [GPL-3.0](LICENSE). The PDF export uses BlockNote's [`@blocknote/xl-pdf-exporter`](https://www.blocknotejs.org/docs/features/export/pdf), which is GPL-3.0 licensed, so the whole project is too. You can use, change and share this code, including commercially, as long as your version stays open source under GPL-3.0. To use it in a closed-source product, remove the PDF exporter or get a [BlockNote commercial license](https://www.blocknotejs.org/pricing).
+
+## Euler development scheduler
+
+Euler is the automated maintenance agent in this fork. GitHub Actions checks
+at :07 and :37. Each **Asia/Kolkata** date has a stable, randomly spaced plan of
+one to five half-hour slots. That target is a maximum, not a quota. A slot
+can use its next check on the same date; older slots are not backfilled.
+GitHub can delay or drop scheduled events, so this is not an exact timer.
+
+1. In the **fork**, review and merge the setup PR yourself. GitHub runs
+   schedules and makes new manual workflows available from the default branch.
+   Under **Actions**, enable workflows for the fork if GitHub asks.
+2. Run **Actions → Euler Outpost development → Run workflow** first with the
+   defaults: **dry_run** checked and **mode = fixtures**. This uses a local
+   test repository on the runner. It does not call the model, push a branch,
+   or open a PR. The setup PR also runs these fixtures without secrets.
+3. In **Settings → Secrets and variables → Actions → Secrets**, add a
+   repository secret named **`OPENAI_API_KEY`** from an OpenAI API project
+   authorized for the model and usage. Never put it in source code or chat.
+   Optional Actions **variable**: **`EULER_MODEL`**, an API-accessible Codex
+   model ID. If unset the pinned Codex action chooses its default.
+4. To preview a real candidate, leave **dry_run** checked, choose
+   **mode = slot**, and run during a planned slot. During an off-slot check,
+   read the India plan in the workflow summary and try at the next slot. If
+   invoked during a slot and the model runs, check its API usage and the
+   independent verification results. A dry run never writes to GitHub.
+5. When satisfied, in **Settings → Actions → General → Workflow permissions**
+   allow GitHub Actions to create pull requests using the checkbox labeled
+   **Allow GitHub Actions to create and approve pull requests**. This workflow
+   creates drafts and does not approve or merge PRs. Leave default token
+   permissions restricted; only this workflow's **publish** job requests
+   `contents: write` and `pull-requests: write`. Then add the repository
+   Actions variable **`EULER_SCHEDULE_ENABLED=true`**. An unset value is off.
+   To pause, remove the variable or set it to `false`; cancel any run
+   already in progress if you also need to prevent that run from publishing.
+
+**What a run does.** Euler reads AGENTS.md and pending Euler PR file lists,
+then proposes at most one small change. The allowlist covers limited UI
+components, documentation and isolated tests. It excludes authentication,
+billing, secrets, deployment, dependencies and the scheduler. A clean,
+separate job applies the exact candidate and runs dependency installation,
+ESLint, TypeScript and available tests. Any nonzero check or empty candidate
+stops publication, with a reason in the run summary. The publish job does
+not install dependencies or execute candidate code. It creates a
+`github-actions[bot]` commit on `euler/daily/YYYY-MM-DD` in this fork only.
+It makes one fork-local draft PR per day and appends later validated commits
+one at a time. The commit's India date and slot trailer are the durable
+record; if draft creation fails after a push, a later check can recover
+the draft without another commit. Keep the daily branch until that day is
+over. Closing, merging, or marking the draft ready ends writes for that day.
+Merge and upstream submissions are always manual.
+
+**Local scheduler verification:** `python3 -B -m unittest -v euler_scheduler_test`.
+These fixtures exercise the India schedule, an actual local Git patch and
+push, no-change and failing-check paths, duplicate prevention, later
+pushes to the same draft, and push/PR recovery with a simulated GitHub API.
+`actionlint` checks the Actions YAML. A successful fixture run is not a
+live model or publishing test.
