@@ -234,7 +234,7 @@ not install dependencies or execute candidate code. It creates a
 `github-actions[bot]` commit on `euler/daily/YYYY-MM-DD` in this fork only.
 It makes one fork-local draft PR per day and appends later validated commits
 one at a time. The commit's India date and slot trailer are the durable
-record; if draft creation fails after a push, a later check can recover
+record; if draft creation fails after a push, a later idle check (including the next two India days) can recover
 the draft without another commit. Keep the daily branch until that day is
 over. Closing, merging, or marking the draft ready ends writes for that day.
 Merge and upstream submissions are always manual.

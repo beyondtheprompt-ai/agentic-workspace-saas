@@ -138,8 +138,10 @@ class GitTests(unittest.TestCase):
         with patch.object(e, "day_pr", return_value=None), patch.object(
             e, "api", return_value={"html_url": "https://example.invalid/fixture"}
         ) as git_api:
-            # Simulate a later no-slot check recovering the missing draft.
-            e.publish(None)
+            # Next day's idle check can recover the draft without another push.
+            next_date = (dt.date.fromisoformat(self.date) + dt.timedelta(days=1)).isoformat()
+            with patch.object(e, "now", return_value=at(next_date, 0)):
+                e.publish(None)
             self.assertIn("draft=true", git_api.call_args.args)
         draft = {"state": "open", "draft": True, "base": {"ref": "main"},
                  "number": 1, "html_url": "https://example.invalid/fixture"}
@@ -150,13 +152,20 @@ class GitTests(unittest.TestCase):
         self.assertEqual(e.remote_head(self.branch), head)
         self.assertEqual(e.remote_head("main"), self.base)
 
+    def test_expired_patch_cannot_push_a_contribution(self):
+        fname = self.candidate()
+        next_date = (dt.date.fromisoformat(self.date) + dt.timedelta(days=1)).isoformat()
+        with patch.object(e, "now", return_value=at(next_date, 0)):
+            e.publish(fname)
+        self.assertFalse(e.remote_head(self.branch))
+
     def test_later_slot_appends_to_same_draft(self):
         plans = e.schedule(self.date)
         self.assertGreaterEqual(len(plans), 2)
         fname = self.candidate()
         pr = {"state": "open", "draft": True, "base": {"ref": "main"},
               "number": 7, "html_url": "https://example.invalid/fixture"}
-        with patch.object(e, "api", return_value=pr):
+        with patch.object(e, "day_pr", return_value=None), patch.object(e, "api", return_value=pr):
             e.publish(fname)
         first = e.remote_head(self.branch)
         text = Path("README.md").read_text()

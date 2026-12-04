@@ -143,11 +143,24 @@ def plan():
         return
     head = remote_head(branch)
     entries = ledger(head, date)
-    pr = day_pr(branch) if head else None
+    pr = day_pr(branch)
     active = not pr or (pr["state"] == "open" and pr["draft"])
     if not active:
         summary("Skipped: today's draft was closed, merged, or marked ready.")
     slot = due(created, actual, entries) if active else None
+    if slot is None and not (head and not pr):
+        # PR repair is not a contribution: look back on idle checks so a
+        # successful last slot can still get its draft after midnight.
+        for days in (1, 2):
+            old_date = (actual.date() - dt.timedelta(days=days)).isoformat()
+            old_branch = PREFIX + old_date
+            old_head = remote_head(old_branch)
+            if old_head and not day_pr(old_branch):
+                ledger(old_head, old_date)
+                summary(f"Recovering the missing draft for {old_date}; no new contribution.")
+                output(date=old_date, branch=old_branch, recover="true",
+                       head=old_head, slot="", base=old_head)
+                return
     output(date=date, branch=branch, recover=str(bool(head and not pr)).lower(),
            head=head, slot="" if slot is None else f"{slot:02}",
            base=head or git("rev-parse", "HEAD"))
@@ -259,12 +272,16 @@ def publish(patch):
             or branch != PREFIX + date or not re.fullmatch(SHA, base)):
         raise ValueError("Invalid publishing target")
     current_date, current_tick = tick(now())
-    if current_date != date:
+    old_day = current_date != date
+    age = (dt.date.fromisoformat(current_date) - dt.date.fromisoformat(date)).days
+    if old_day and (patch or age not in (1, 2)):
         summary("Skipped: India calendar day expired.")
         return
     remote = remote_head(branch)
     entries = ledger(remote, date)
-    pr = day_pr(branch) if remote else None
+    pr = day_pr(branch)
+    if old_day and (not remote or pr):
+        return
     if pr and (pr["base"]["ref"] != default or pr["state"] != "open" or not pr["draft"]):
         summary("Skipped: the existing daily PR is not an open draft to the default branch.")
         return
