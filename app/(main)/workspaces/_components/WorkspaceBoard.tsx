@@ -6,8 +6,8 @@ import { MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import { DragDropContext, Draggable, Droppable, type DropResult } from "@hello-pangea/dnd";
 import { deleteWorkspace, moveWorkspace } from "@/actions/workspace";
 import { useFetch } from "@/hooks/use-fetch";
-import type { WorkspaceStatus } from "@/lib/generated/prisma/enums";
 import { WORKSPACE_STATUSES } from "@/lib/workspace-status";
+import { columnItems, planWorkspaceMove } from "./workspace-board-state";
 import { WorkspaceDialog } from "@/components/WorkspaceDialog";
 import { WorkspaceCard, type WorkspaceCardData } from "@/components/WorkspaceCard";
 import { Button } from "@/components/ui/button";
@@ -29,18 +29,6 @@ import {
 } from "@/components/ui/alert-dialog";
 
 type BoardWorkspace = WorkspaceCardData & { position: number };
-
-function columnItems(workspaces: BoardWorkspace[], status: WorkspaceStatus) {
-  return workspaces.filter((w) => w.status === status).sort((a, b) => a.position - b.position);
-}
-
-// Midpoint between the new neighbors, so only the dropped card needs saving.
-function positionBetween(before?: BoardWorkspace, after?: BoardWorkspace) {
-  if (before && after) return (before.position + after.position) / 2;
-  if (before) return before.position + 1;
-  if (after) return after.position - 1;
-  return 0;
-}
 
 export function WorkspaceBoard({ workspaces }: { workspaces: BoardWorkspace[] }) {
   const [items, setItems] = useState(workspaces);
@@ -70,19 +58,15 @@ export function WorkspaceBoard({ workspaces }: { workspaces: BoardWorkspace[] })
     setOpenDialog(null);
   };
 
-  const handleDragEnd = async ({ draggableId, source, destination }: DropResult) => {
-    if (!destination) return;
-    if (destination.droppableId === source.droppableId && destination.index === source.index) return;
-
-    const status = destination.droppableId as WorkspaceStatus;
-    const target = columnItems(items, status).filter((w) => w.id !== draggableId);
-    const position = positionBetween(target[destination.index - 1], target[destination.index]);
+  const handleDragEnd = async (drop: DropResult) => {
+    const move = planWorkspaceMove(items, drop);
+    if (!move) return;
 
     const previous = items;
-    setItems(items.map((w) => (w.id === draggableId ? { ...w, status, position } : w)));
+    setItems(move.nextItems);
 
     try {
-      await moveWorkspace(draggableId, status, position);
+      await moveWorkspace(drop.draggableId, move.status, move.position);
     } catch {
       setItems(previous);
       toast.error("Couldn't move workspace");
