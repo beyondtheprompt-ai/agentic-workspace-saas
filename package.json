@@ -8,6 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "node --test",
     "postinstall": "prisma generate",
     "seed": "tsx --env-file=.env prisma/seed.ts"
   },
