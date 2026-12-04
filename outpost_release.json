@@ -1,0 +1,30 @@
+{
+  "approved": false,
+  "tasks": [
+    {
+      "id": "OUT-101",
+      "title": "Reproducible setup instructions",
+      "acceptance": "Correct README setup to use the verified clean CI install and Next.js route type generation before TypeScript. Do not edit the Euler scheduler section. State which commands were independently verified.",
+      "paths": ["README.md"]
+    },
+    {
+      "id": "OUT-102",
+      "title": "Binary round-trip regression tests",
+      "acceptance": "Add Node assertions for empty bytes, high bytes, and mixed bytes using the existing Base64 exports. Run node --test tests/base64.test.mjs; use Node 24 native type stripping for importing a TypeScript module.",
+      "paths": ["tests/base64.test.mjs"]
+    },
+    {
+      "id": "OUT-103",
+      "title": "Landing keyboard and reduced-motion check",
+      "acceptance": "Reproduce one concrete reduced-motion or decorative-content accessibility issue; add one focused change and record the observed before/after. If none is reproducible, leave the tree unchanged.",
+      "paths": ["app/globals.css", "app/_components/MapAnnotations.tsx", "app/_components/SurfaceVisuals.tsx", "docs/landing-accessibility.md"]
+    }
+  ],
+  "gates": [
+    {"id": "G-01", "title": "Clean setup and production build"},
+    {"id": "G-02", "title": "Workspace lifecycle and persistence"},
+    {"id": "G-03", "title": "Agent canvas and document operation"},
+    {"id": "G-04", "title": "Collaboration, sharing and owner access review"},
+    {"id": "G-05", "title": "Production hosting, license and billing decision"}
+  ]
+}

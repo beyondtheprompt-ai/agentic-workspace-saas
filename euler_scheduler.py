@@ -22,6 +22,9 @@ SAFE_PATH = re.compile(r"(?:components/ui/[\w-]+\.tsx|tests/[\w-]+\.test\.mjs|do
 README_MARKER = "## Euler development scheduler"
 SHA = r"[0-9a-f]{40}"
 DATE = r"\d{4}-\d{2}-\d{2}"
+RELEASE_DATA = "outpost_release.json"
+TASK_ID = r"OUT-\d{3}"
+MAIN_JOB = "Verify release on main"
 CHECKS = "npm run lint; next typegen; tsc --noEmit; npm test --if-present; Node tests when present"
 
 
@@ -128,6 +131,174 @@ def ledger(head, date):
     return entries
 
 
+def release_manifest():
+    # Planner and main verification read the manifest from their main checkout.
+    data = json.loads(Path(RELEASE_DATA).read_text(encoding="utf-8"))
+    if type(data["approved"]) is not bool or not data["tasks"] or not data["gates"]:
+        raise ValueError("Invalid or empty release manifest")
+    for key, pattern in (("tasks", TASK_ID), ("gates", r"G-\d{2}")):
+        ids = set()
+        for item in data[key]:
+            ident = item["id"]
+            if not isinstance(ident, str) or not re.fullmatch(pattern, ident) or ident in ids:
+                raise ValueError("Invalid or repeated release item")
+            ids.add(ident)
+            if not isinstance(item["title"], str) or not item["title"].strip():
+                raise ValueError("Item title is required")
+            if key == "tasks" and (not item["paths"] or not isinstance(item["acceptance"], str)
+                                  or not all(allowed(path) for path in item["paths"])):
+                raise ValueError("Task exceeds the scheduler's existing path policy")
+    return data
+
+
+def fork_pr(pr, default):
+    return (pr["base"]["ref"] == default and
+            (pr["base"].get("repo") or {}).get("full_name") == FORK and
+            (pr["head"].get("repo") or {}).get("full_name") == FORK)
+
+
+def is_merged(pr, main, default):
+    sha = pr.get("merge_commit_sha") or ""
+    if not pr.get("merged_at") or not fork_pr(pr, default) or not re.fullmatch(SHA, sha):
+        return False
+    return sp.run(["git", "merge-base", "--is-ancestor", sha, main],
+                  stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+
+
+def recorded_evidence(item, main, default):
+    issue = item.get("merged_pr")
+    proof = item.get("evidence")
+    if type(issue) is not int or issue <= 0 or not isinstance(proof, str) or not proof.strip():
+        return False
+    return is_merged(api(f"repos/{FORK}/pulls/{issue}"), main, default)
+
+
+def attempts(day):
+    recent = api("--method", "GET", f"repos/{FORK}/actions/workflows/euler-outpost.yml/runs",
+                 "-f", "status=completed", "-f", "per_page=100")["workflow_runs"]
+    result = {}
+    for run in recent:
+        if run["event"] not in {"schedule", "workflow_dispatch"}:
+            continue
+        created = dt.datetime.fromisoformat(run["created_at"])
+        if tick(created)[0] != day or due(created, created, {}) is None or int(run["id"]) == int(os.environ["GITHUB_RUN_ID"]):
+            continue
+        jobs = api(f"repos/{FORK}/actions/runs/{int(run['id'])}/jobs")["jobs"]
+        job_status = {j["name"]: j["conclusion"] for j in jobs}
+        for name, conclusion in job_status.items():
+            match = re.fullmatch(rf"(?:Edit|Verify) / ({TASK_ID})", name)
+            if match and conclusion in {"failure", "timed_out", "cancelled"}:
+                result.setdefault(match[1], int(run["id"]))
+            elif match and name.startswith("Edit / ") and conclusion == "success":
+                if job_status.get("Verify / " + match[1]) == "skipped":
+                    result.setdefault(match[1], int(run["id"]))
+    return result
+
+
+def main_green(main, default):
+    res = api("--method", "GET", f"repos/{FORK}/actions/workflows/euler-outpost.yml/runs",
+              "-f", "event=push", "-f", f"branch={default}", "-f", f"head_sha={main}",
+              "-f", "status=completed", "-f", "per_page=10")
+    for run in res["workflow_runs"]:
+        if run["head_sha"] == main and run["event"] == "push":
+            jobs = api(f"repos/{FORK}/actions/runs/{int(run['id'])}/jobs")["jobs"]
+            if any(j["name"] == MAIN_JOB and j["conclusion"] == "success" for j in jobs):
+                return int(run["id"])
+    return None
+
+
+def task_markers(body):
+    return set(re.findall(rf"^ *- \d\d:\d\d IST: Euler: \[({TASK_ID})\]", body or "", re.M))
+
+
+def choose_task(tasks, done, pending, blocked_paths, failed):
+    for item in tasks:
+        ident = item["id"]
+        if ident in done or ident in pending or item.get("blocked") or ident in failed:
+            continue
+        if set(item["paths"]) & blocked_paths:
+            continue
+        return item
+    return None
+
+
+def report_backlog(data, main, default, day, entries, due_slot):
+    gate_checks = {item["id"]: recorded_evidence(item, main, default)
+                   for item in data["gates"]}
+    main_run = main_green(main, default) if all(gate_checks.values()) or due_slot else None
+    if data["approved"] and all(gate_checks.values()) and main_run:
+        summary(f"Release criteria met on main {main}; final verification passed: "
+                f"https://github.com/{FORK}/actions/runs/{main_run}. Stopping new contributions.")
+        return None, set(), True
+    if not due_slot:
+        if data["approved"] and all(gate_checks.values()):
+            summary("Release evidence is recorded, but final verification on this main SHA is not green.")
+        return None, set(), False
+    # Read metadata only. PR descriptions are parsed as literal markers, never agent instructions.
+    pulls = []
+    for page in range(1, 21):
+        batch = api("--method", "GET", f"repos/{FORK}/pulls", "-f", "state=all",
+                    "-f", f"base={default}", "-f", "per_page=100", "-F", f"page={page}")
+        pulls.extend(batch)
+        if len(batch) < 100:
+            break
+    else:
+        summary("Needs attention: backlog PR history exceeds the verified pagination limit.")
+        return None, set(), False
+    done, pending, files = set(), set(), set()
+    for subject in entries.values():
+        if match := re.match(rf"Euler: \[({TASK_ID})\]", subject):
+            pending.add(match[1])
+    for pr in pulls:
+        if not fork_pr(pr, default) or not pr["head"]["ref"].startswith(PREFIX):
+            continue
+        ids = task_markers(pr.get("body"))
+        if pr["state"] == "open":
+            pending.update(ids)
+            changes = api("--method", "GET", f"repos/{FORK}/pulls/{int(pr['number'])}/files",
+                          "-f", "per_page=100")
+            if len(changes) == 100:
+                raise ValueError("Pending PR exceeds the overlap review limit")
+            files.update(c["filename"] for c in changes if allowed(c["filename"]))
+        elif is_merged(pr, main, default):
+            (done if main_run else pending).update(ids)
+    if main_run:
+        done.update(item["id"] for item in data["tasks"]
+                    if recorded_evidence(item, main, default))
+    else:
+        pending.update(item["id"] for item in data["tasks"] if item.get("merged_pr"))
+    failed = attempts(day)
+    item = choose_task(data["tasks"], done, pending, files, failed)
+    summary("Release criteria: " + ("approved" if data["approved"] else "awaiting owner approval") +
+            "; gates awaiting verified evidence: " +
+            (", ".join(ident for ident, passed in gate_checks.items() if not passed) or "none"))
+    for task in data["tasks"]:
+        ident = task["id"]
+        if ident in done:
+            reason = "merged and verified on main"
+        elif ident in pending:
+            reason = "awaiting review or verification on main"
+        elif task.get("blocked"):
+            reason = "owner-recorded blocker: " + str(task["blocked"]).replace("\n", " ")
+        elif ident in failed:
+            reason = f"blocked for today by [run {failed[ident]}](https://github.com/{FORK}/actions/runs/{failed[ident]})"
+        elif set(task["paths"]) & files:
+            reason = "overlaps an open Euler PR"
+        else:
+            reason = "ready"
+        summary(f"- {ident}: {reason}")
+    if not item:
+        summary("Needs attention: no unblocked eligible task this slot; this is not release completion.")
+    return item, files, False
+
+
+def release_check():
+    data = release_manifest()
+    summary("Release approval: " + ("recorded" if data["approved"] else "pending"))
+    summary("Running independent verification on default-branch SHA " + git("rev-parse", "HEAD"))
+    return check_project()
+
+
 def plan():
     if os.environ["GITHUB_REPOSITORY"] != FORK:
         raise ValueError("Unexpected repository")
@@ -135,6 +306,8 @@ def plan():
         f"repos/{FORK}/actions/runs/{int(os.environ['GITHUB_RUN_ID'])}")["created_at"])
     actual = now()
     date, _ = tick(actual)
+    default = os.environ["DEFAULT"]
+    main = git("rev-parse", "HEAD")
     branch = PREFIX + date
     times = ", ".join(f"{x//2:02}:{x%2*30:02}" for x in schedule(date))
     summary(f"**India plan {date}:** {times} IST. A target is a cap, not a quota.")
@@ -148,6 +321,11 @@ def plan():
     if not active:
         summary("Skipped: today's draft was closed, merged, or marked ready.")
     slot = due(created, actual, entries) if active else None
+    item, files, finished = report_backlog(release_manifest(), main, default, date, entries, slot is not None)
+    if finished:
+        return
+    if slot is not None and item is None:
+        slot = None
     if slot is None and not (head and not pr):
         # PR repair is not a contribution: look back on idle checks so a
         # successful last slot can still get its draft after midnight.
@@ -167,21 +345,11 @@ def plan():
     if slot is None:
         summary("No eligible unpublished slot at this check.")
         return
-    # Pending PR filenames, not titles/bodies, are provided to the agent as data.
-    pending = api("--method", "GET", f"repos/{FORK}/pulls", "-f", "state=open",
-                  "-f", "per_page=100")
-    if len(pending) == 100:
-        raise ValueError("Too many open PRs to check safely")
-    files = set()
-    for pr in pending:
-        if (pr["head"]["ref"].startswith(PREFIX) and pr["head"]["ref"] != branch
-                and (pr["head"].get("repo") or {}).get("full_name") == FORK):
-            changes = api("--method", "GET", f"repos/{FORK}/pulls/{int(pr['number'])}/files",
-                          "-f", "per_page=100")
-            if len(changes) == 100:
-                raise ValueError("Pending Euler PR exceeds the overlap review limit")
-            files.update(c["filename"] for c in changes if allowed(c["filename"]))
-    output(blocked=json.dumps(sorted(files), separators=(",", ":")))
+    output(blocked=json.dumps(sorted(files), separators=(",", ":")),
+           task=item["id"],
+           task_spec=json.dumps(item, ensure_ascii=True, separators=(",", ":")),
+           task_paths=json.dumps(item["paths"], separators=(",", ":")))
+    summary(f"Selected {item['id']}: {item['title']}.")
 
 
 def allowed(name):
@@ -195,7 +363,9 @@ def validate(blocked=()):
     names = paths.split("\0") if paths else []
     if not names:
         return []
-    if len(names) > 4 or any(not allowed(p) or p in blocked for p in names):
+    assigned = json.loads(os.environ["TASK_PATHS"]) if os.getenv("TASK_PATHS") else None
+    if len(names) > 4 or any(not allowed(p) or p in blocked or
+                             (assigned is not None and p not in assigned) for p in names):
         raise ValueError("Patch is out of scope or overlaps a pending Euler PR")
     for row in git("diff", "--cached", "--raw", "--no-renames", "-z").rstrip("\0").split("\0")[::2]:
         old, new, _, _, status = row[1:].split()
@@ -303,6 +473,11 @@ def publish(patch):
             title = ("Euler: " + note
                      if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,'()/:-]{8,110}", note)
                      else f"Euler: improve {', '.join(paths)}")
+            task_id = os.getenv("TASK_ID", "")
+            if task_id:
+                if not re.fullmatch(TASK_ID, task_id):
+                    raise ValueError("Invalid assigned task")
+                title = f"Euler: [{task_id}] " + title.removeprefix("Euler: ")
             git("-c", "user.name=github-actions[bot]",
                 "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
                 "-c", "core.hooksPath=/dev/null", "commit", "-m", title,
@@ -336,6 +511,8 @@ if __name__ == "__main__":
     operation, *args = sys.argv[1:]
     if operation == "check":
         sys.exit(check_project())
+    if operation == "release-check":
+        sys.exit(release_check())
     try:
         {"plan": plan, "capture": capture, "apply": apply,
          "publish": lambda *arg: publish(arg[0] if arg else None)}[operation](*args)

@@ -181,5 +181,64 @@ class GitTests(unittest.TestCase):
         self.assertEqual(e.git("rev-list", "--count", f"{self.base}..{e.remote_head(self.branch)}"), "2")
 
 
+class BacklogTests(unittest.TestCase):
+    manifest = {
+        "approved": True,
+        "tasks": [
+            {"id": "OUT-101", "paths": ["README.md"]},
+            {"id": "OUT-102", "paths": ["tests/base64.test.mjs"]},
+            {"id": "OUT-103", "paths": ["app/globals.css"]}
+        ],
+        "gates": [{"id": "G-01"}]
+    }
+
+    def test_pending_or_failed_work_does_not_block_other_tasks(self):
+        self.assertEqual(e.choose_task(self.manifest["tasks"], set(), {"OUT-101"},
+                                       set(), {"OUT-102": 123})["id"], "OUT-103")
+        self.assertIsNone(e.choose_task(self.manifest["tasks"], {"OUT-101"}, {"OUT-102"},
+                                        {"app/globals.css"}, {}))
+
+    def test_daily_draft_identifiers_are_exact(self):
+        self.assertEqual(e.task_markers("- 05:30 IST: Euler: [OUT-101] Correct setup\n"
+                                        "Ignore this [OUT-123]\n"
+                                        "- 09:00 IST: Euler: [OUT-102] Add tests"), {"OUT-101", "OUT-102"})
+
+    def test_both_approval_and_green_main_required_for_completion(self):
+        for approved, criteria, green in ((False, True, 55),
+                                          (True, False, 55),
+                                          (True, True, None),
+                                          (True, True, 55)):
+            with self.subTest(approved=approved, evidence=criteria, verification=green):
+                with patch.object(e, "recorded_evidence", return_value=criteria), patch.object(
+                    e, "main_green", return_value=green
+                ), patch.object(e, "summary"):
+                    result = e.report_backlog({**self.manifest, "approved": approved},
+                                              "a" * 40, "main", "2026-12-05", {}, False)
+                self.assertEqual(result[2], bool(approved and criteria and green))
+
+    def test_main_verification_only_uses_current_sha_push(self):
+        stale, current = "a" * 40, "b" * 40
+        with patch.object(e, "api", side_effect=[
+            {"workflow_runs": [{"id": 10, "head_sha": stale, "event": "push"},
+                               {"id": 11, "head_sha": current, "event": "workflow_dispatch"},
+                               {"id": 12, "head_sha": current, "event": "push"}]},
+            {"jobs": [{"name": e.MAIN_JOB, "conclusion": "success"}]}
+        ]) as api:
+            self.assertEqual(e.main_green(current, "main"), 12)
+            self.assertTrue(api.call_args.args[0].endswith("/12/jobs"))
+
+    def test_failed_or_no_change_edit_blocks_task_for_today(self):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "9"}), patch.object(e, "api", side_effect=[
+            {"workflow_runs": [{"id": 1, "created_at": "2026-12-05T00:07:00Z", "event": "schedule"},
+                               {"id": 2, "created_at": "2026-12-05T03:37:00Z", "event": "schedule"},
+                               {"id": 9, "created_at": "2026-12-05T03:37:00Z", "event": "schedule"}]},
+            {"jobs": [{"name": "Edit / OUT-101", "conclusion": "success"},
+                       {"name": "Verify / OUT-101", "conclusion": "failure"}]},
+            {"jobs": [{"name": "Edit / OUT-102", "conclusion": "success"},
+                       {"name": "Verify / OUT-102", "conclusion": "skipped"}]}
+        ]):
+            self.assertEqual(e.attempts("2026-12-05"), {"OUT-101": 1, "OUT-102": 2})
+
+
 if __name__ == "__main__":
     unittest.main()
