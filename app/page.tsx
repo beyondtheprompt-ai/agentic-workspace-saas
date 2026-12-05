@@ -37,15 +37,14 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Product walkthrough. Muted + playsInline are required for autoplay on mobile; WebM is
-            smaller, with MP4 as the fallback for browsers without VP9. */}
+        {/* Keep the poster still until the visitor chooses to play. WebM is smaller,
+            with MP4 as the fallback for browsers without VP9. */}
         <div className="survey-frame scroll-tilt mx-auto mt-16 max-w-5xl">
           {/* A slightly narrower frame than the 16:9 video, so object-cover trims the sides. */}
           <div className="aspect-16/9.25 overflow-hidden rounded-2xl border border-white/10 bg-card shadow-2xl shadow-black/40">
             <video
-              autoPlay
-              muted
-              loop
+              controls
+              preload="none"
               playsInline
               poster="/videos/hero-poster.jpg"
               aria-label="Outpost walkthrough: the agent draws an architecture diagram and writes the spec"
