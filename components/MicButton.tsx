@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Mic, Square } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 
 // The browser's built-in speech recognition (Chrome, Edge, Safari). TypeScript doesn't ship
@@ -12,6 +13,7 @@ type Recognition = {
   lang: string;
   onresult: (event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
   onend: () => void;
+  onerror: (event: { error: string }) => void;
   start: () => void;
   stop: () => void;
   abort: () => void;
@@ -44,7 +46,11 @@ export function MicButton({
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<Recognition | null>(null);
 
-  useEffect(() => () => recognitionRef.current?.abort(), []);
+  useEffect(() => () => {
+    const active = recognitionRef.current;
+    recognitionRef.current = null;
+    active?.abort();
+  }, []);
 
   if (!supported) return null;
 
@@ -63,14 +69,31 @@ export function MicButton({
 
     const base = value.trim() ? `${value.trim()} ` : "";
     recognition.onresult = (event) => {
+      if (recognitionRef.current !== recognition) return;
       const spoken = Array.from(event.results, (result) => result[0].transcript).join("");
       onChange(base + spoken);
     };
-    recognition.onend = () => setListening(false);
+    const finish = () => {
+      if (recognitionRef.current !== recognition) return false;
+      recognitionRef.current = null;
+      setListening(false);
+      return true;
+    };
+    recognition.onend = finish;
+    recognition.onerror = ({ error }) => {
+      if (!finish() || error === "aborted") return;
+      toast.error(error === "not-allowed" || error === "service-not-allowed"
+        ? "Microphone access was denied. Allow it in your browser or type instead."
+        : "Dictation stopped. Try again or type instead.");
+    };
 
     recognitionRef.current = recognition;
-    recognition.start();
     setListening(true);
+    try {
+      recognition.start();
+    } catch {
+      if (finish()) toast.error("Could not start dictation. Try again or type instead.");
+    }
   };
 
   return (
