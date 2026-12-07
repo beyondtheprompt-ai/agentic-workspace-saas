@@ -12,32 +12,32 @@ export function EditableWorkspaceName({
   initialName: string;
 }) {
   const [editing, setEditing] = useState(false);
+  const [savedName, setSavedName] = useState(initialName);
   const [name, setName] = useState(initialName);
-  const { fn: updateWorkspaceFn } = useFetch(updateWorkspace);
+  const { fn: updateWorkspaceFn, loading } = useFetch(updateWorkspace);
 
   const commit = async () => {
     setEditing(false);
     const trimmed = name.trim();
-    // Nothing to save — revert rather than firing a no-op mutation.
-    if (!trimmed || trimmed === initialName) {
-      setName(initialName);
-      return;
-    }
-    await updateWorkspaceFn(workspaceId, trimmed);
+    if (!trimmed || trimmed === savedName) return;
+    const updated = await updateWorkspaceFn(workspaceId, trimmed);
+    if (updated) setSavedName(updated.name);
   };
 
   if (editing) {
     return (
       <input
+        aria-label="Workspace name"
         value={name}
         onChange={(e) => setName(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-          if (e.key === "Escape") {
-            setName(initialName);
-            setEditing(false);
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.currentTarget.blur(); // Save through the same handler as clicking away.
           }
+          if (e.key === "Escape") setEditing(false);
         }}
         autoFocus
         className="rounded-md border border-input bg-transparent px-1.5 py-0.5 text-sm font-medium outline-none focus:border-ring"
@@ -47,10 +47,14 @@ export function EditableWorkspaceName({
 
   return (
     <button
-      onClick={() => setEditing(true)}
+      disabled={Boolean(loading)}
+      onClick={() => {
+        setName(savedName);
+        setEditing(true);
+      }}
       className="rounded-md px-1.5 py-0.5 text-sm font-medium transition-colors hover:bg-accent"
     >
-      {name}
+      {savedName}
     </button>
   );
 }
