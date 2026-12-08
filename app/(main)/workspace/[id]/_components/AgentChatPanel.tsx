@@ -142,6 +142,7 @@ export function AgentChatPanel({ chat, isReady }: { chat: WorkspaceAgentChat; is
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={submitOnEnter(handleSend)}
+              aria-label="Message to Outpost Agent"
               placeholder="Ask the agent..."
               rows={1}
               disabled={!isReady}
@@ -149,11 +150,11 @@ export function AgentChatPanel({ chat, isReady }: { chat: WorkspaceAgentChat; is
             />
             <MicButton value={input} onChange={setInput} disabled={!isReady} />
             {isBusy ? (
-              <Button size="icon" variant="secondary" onClick={stop}>
+              <Button size="icon" variant="secondary" onClick={stop} aria-label="Stop response">
                 <Square className="size-3.5" />
               </Button>
             ) : (
-              <Button size="icon" onClick={handleSend} disabled={!input.trim() || !isReady}>
+              <Button size="icon" onClick={handleSend} disabled={!input.trim() || !isReady} aria-label="Send message">
                 <Send className="size-4" />
               </Button>
             )}
