@@ -4,6 +4,9 @@ export { cn } from "cn"
 export function submitOnEnter(submit: () => void) {
   return (e: React.KeyboardEvent) => {
     if (e.key !== "Enter" || e.shiftKey) return
+    // Enter may confirm a candidate, not send the draft. Some browsers end
+    // composition before the confirm keydown but still report IME code 229.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     e.preventDefault()
     submit()
   }
