@@ -6,6 +6,7 @@ import { createWorkspace, updateWorkspace } from "@/actions/workspace";
 import { useUpgradeDialog } from "@/components/UpgradeDialog";
 import { UPGRADE_REASONS } from "@/lib/plan-limits";
 import { useFetch } from "@/hooks/use-fetch";
+import { createWorkspaceFormSubmit } from "./workspace-form-submit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -55,24 +56,25 @@ export function WorkspaceDialog({
 function WorkspaceForm({ workspace, onDone }: { workspace?: EditableWorkspace; onDone: () => void }) {
   const [name, setName] = useState(workspace?.name ?? "");
   const [description, setDescription] = useState(workspace?.description ?? "");
+  const [submitOnce] = useState(createWorkspaceFormSubmit);
   const router = useRouter();
   const { fn: createWorkspaceFn, loading: creating } = useFetch(createWorkspace);
   const { fn: updateWorkspaceFn, loading: updating } = useFetch(updateWorkspace);
   const loading = creating || updating;
   const openUpgrade = useUpgradeDialog();
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => submitOnce(name, async (trimmedName) => {
     if (workspace) {
-      const updated = await updateWorkspaceFn(workspace.id, name, description);
+      const updated = await updateWorkspaceFn(workspace.id, trimmedName, description);
       if (updated) onDone();
       return;
     }
-    const result = await createWorkspaceFn(name, description);
+    const result = await createWorkspaceFn(trimmedName, description);
     if (!result) return;
     onDone();
     if ("limit" in result) return openUpgrade(UPGRADE_REASONS[result.limit]);
     router.push(`/workspace/${result.workspace.id}`);
-  };
+  });
 
   return (
     <>
